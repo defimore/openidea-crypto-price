@@ -1,0 +1,33 @@
+{
+  "properties": {
+    "symbols": {
+      "type": "string",
+      "title": "交易对",
+      "description": "逗号分隔，数量不限。写 BTC 会自动补成 BTCUSDT，也可直接写 BTCUSDT、ETHUSDT。",
+      "default": "BTCUSDT, ETHUSDT"
+    },
+    "refresh_secs": {
+      "type": "integer",
+      "title": "刷新间隔（秒）",
+      "description": "直接输入秒数，5 到 3600。超出范围按边界值生效。",
+      "minimum": 5,
+      "maximum": 3600,
+      "default": 30
+    },
+    "decimals": {
+      "type": "integer",
+      "title": "小数位数",
+      "description": "0 表示自动（按价格大小选 2/4/6/8 位，并去掉多余的 0）；1 到 8 表示固定位数。",
+      "presentation": "slider",
+      "minimum": 0,
+      "maximum": 8,
+      "step": 1,
+      "default": 0
+    },
+    "show_change": {
+      "type": "boolean",
+      "title": "在状态栏显示 24 小时涨跌幅",
+      "default": true
+    }
+  }
+}

@@ -1,0 +1,41 @@
+id = "zry.crypto-price"
+name = "Crypto Price"
+version = "0.1.1"
+description = "在状态栏显示加密货币价格。可配置任意数量的交易对（如 BTCUSDT、ETHUSDT），按设定的间隔定时刷新行情，点击状态栏条目立即刷新。不需要 API Key。"
+authors = ["zry"]
+license = "MIT"
+categories = ["tools"]
+# 组件是用随 0.1.59 发布的 SDK 编译的，导入的是 API 1.22 的 world，
+# 所以这里必须如实写 ^1.22（市场索引也会按组件 API 收窄到这个范围）。
+engines.openidea = "^1.22"
+icon = "icons/icon.svg"
+wasm = "dist/plugin.wasm"
+
+# on-startup-finished：IDE 就绪后立刻拉一次，状态栏马上有数
+# on-schedule:60：心跳，负责在 60 秒内跟进设置变更、并在定时器丢失时重新装填
+# （真正的请求间隔由 host::schedule 的毫秒级定时器控制，可低至 5 秒）
+activation = ["on-startup-finished", "on-schedule:60"]
+
+# 只申请网络能力：不读项目文件、不执行任何程序、不写磁盘
+[capabilities]
+required = ["net:data-api.binance.vision"]
+
+[[contributes.commands]]
+id = "refresh"
+title = "Crypto Price: 立即刷新报价"
+category = "Crypto Price"
+
+[[contributes.commands]]
+id = "settings"
+title = "Crypto Price: 打开设置"
+category = "Crypto Price"
+
+[[contributes.statusBar]]
+id = "crypto-price"
+text = "₿ …"
+tooltip = "Crypto Price：正在获取行情。点击立即刷新。"
+command = "refresh"
+
+[contributes.settings]
+title = "Crypto Price"
+schema = "settings.schema.json"
