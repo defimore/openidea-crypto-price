@@ -56,7 +56,10 @@ struct Config {
 }
 
 impl Config {
-    /// 用于判断"用户改了设置"的指纹。
+    /// 用于判断"请求内容变了"的指纹（交易对与涨跌幅开关）。
+    ///
+    /// 刻意不含 `refresh_secs`：间隔变了不需要重新请求，只需要把定时器按新值重装
+    /// （见 `CryptoPrice::armed_ms`）。
     fn signature(&self) -> String {
         format!("{}|{}", self.symbols.join(","), self.show_change)
     }
@@ -77,6 +80,12 @@ struct CryptoPrice {
     missed: u32,
     /// 当前已绘制的小数位数，用于发现"只改了显示设置"的变化。
     shown_decimals: usize,
+    /// 当前已经排队的定时器延迟（毫秒）。
+    ///
+    /// 定时器一旦装填就按旧延迟走，改了 `refresh_secs` 不会自动生效，
+    /// 所以心跳要拿它和当前设置比一比，不一致才重装——
+    /// 既保证"改间隔在下一次心跳内生效"，又不会把没变的长间隔一直往后推。
+    armed_ms: u32,
 }
 
 
@@ -145,6 +154,7 @@ impl CryptoPrice {
     fn rearm(&mut self, cfg: &Config) {
         // 失败只可能是参数越界（本插件 5–3600 秒，不会越界）；真失败时下个心跳还会重试。
         let _ = host::schedule(TIMER_ID, cfg.refresh_ms());
+        self.armed_ms = cfg.refresh_ms();
         self.missed = 0;
     }
 
@@ -158,9 +168,11 @@ impl CryptoPrice {
     /// 60 秒心跳：设置变更立即生效；否则只在定时器链明显断掉时兜底重装。
     ///
     /// 心跳必须"不打扰"正常运行：每次都重装会把间隔 ≥ 60 秒的定时器一直往后推，
-    /// 那样 300 秒的间隔就永远等不到触发。
+    /// 那样 300 秒的间隔就永远等不到触发。所以只有"真的变了"才动手：
+    /// 请求内容变了就拉一次，只是间隔变了就按新间隔重装，其余情况只数心跳。
     fn on_heartbeat(&mut self) {
         let cfg = config();
+        self.missed += 1;
         if cfg.signature() != self.signature {
             self.load(&cfg, false);
             self.rearm(&cfg);
@@ -171,9 +183,17 @@ impl CryptoPrice {
             self.shown_decimals = cfg.decimals;
             self.paint(&cfg);
         }
-        self.missed += 1;
+        // 只改了刷新间隔：已经排队的定时器还按旧延迟走，必须重装一次。
+        // 不重新请求——重装后下一次触发就落在新的间隔上（3600 改成 5 就是 5 秒后）。
+        if cfg.refresh_ms() != self.armed_ms {
+            self.rearm(&cfg);
+            self.paint(&cfg); // 提示里的"每 N 秒刷新"跟着更新
+            return;
+        }
         // 间隔 + 180 秒内一次都没触发，就认为链断了（正常情况定时器每 refresh_secs 触发并清零）。
-        if (self.missed as u64) * HEARTBEAT_SECS >= cfg.refresh_secs + 180 {
+        // 阈值按"实际装填的延迟"算，而不是当前设置——两者若不一致，说明上面刚重装过。
+        let armed_secs = u64::from(self.armed_ms).div_ceil(1000);
+        if (self.missed as u64) * HEARTBEAT_SECS >= armed_secs + 180 {
             self.load(&cfg, false);
             self.rearm(&cfg);
         }
@@ -189,6 +209,7 @@ impl Plugin for CryptoPrice {
         self.signature = cfg.signature();
         self.shown_decimals = cfg.decimals;
         let _ = host::schedule(TIMER_ID, FIRST_TICK_MS);
+        self.armed_ms = FIRST_TICK_MS;
         Ok(())
     }
 
@@ -668,5 +689,125 @@ mod tests {
         assert_eq!(sample_config(true, 5).refresh_ms(), 5_000);
         assert_eq!(sample_config(true, 30).refresh_ms(), 30_000);
         assert_eq!(sample_config(true, 3600).refresh_ms(), 3_600_000);
+    }
+
+    // ---- 下面是跑真实生命周期（activate / 定时器 / 心跳）的测试 ----
+    //
+    // 用 SDK 自带的 MockHost：设置、`host::schedule` 排队的定时器、`fetch` 的返回
+    // 都能被观察，所以"改了间隔到底有没有重装定时器"这类问题可以直接断言，
+    // 不用只测纯函数。
+
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{HttpResponse, Plugin};
+
+    const TICKER_BODY: &str =
+        r#"[{"symbol":"BTCUSDT","lastPrice":"97120.45","priceChangePercent":"1.24"}]"#;
+
+    /// 装一个能成功返回行情的 MockHost，设置按参数写好；返回后所有 `host::` 调用都作用在它上面。
+    fn mock_host(refresh_secs: u64) -> MockHost {
+        let host = MockHost::install().with_capabilities(&["net:data-api.binance.vision"]);
+        host.set_setting("symbols", "\"BTCUSDT\"");
+        host.set_setting("refresh_secs", &refresh_secs.to_string());
+        host.set_setting("show_change", "true");
+        host.set_setting("decimals", "0");
+        host.on_fetch(|_| {
+            Ok(HttpResponse { status: 200, headers: Vec::new(), body: TICKER_BODY.as_bytes().to_vec() })
+        });
+        host
+    }
+
+    /// 走一遍 activate + 第一个 tick，让插件停在"定时器已按 refresh_secs 装填"的状态。
+    fn start(host: &MockHost) -> CryptoPrice {
+        let mut plugin = CryptoPrice::default();
+        plugin.activate(&host.context("zry.crypto-price")).unwrap();
+        let tick = host.fire_timer(TIMER_ID).expect("activate 会装一个首 tick");
+        plugin.handle_events(&[tick], &host.invocation());
+        plugin
+    }
+
+    fn armed(host: &MockHost) -> Option<u32> {
+        host.timers().get(TIMER_ID).copied()
+    }
+
+    #[test]
+    fn shortening_the_interval_rearms_the_timer_on_the_next_heartbeat() {
+        let host = mock_host(3600);
+        let mut plugin = start(&host);
+        assert_eq!(armed(&host), Some(3_600_000), "首 tick 后按 3600 秒装填");
+        assert_eq!(host.requests().len(), 1);
+
+        // 只改间隔，交易对和显示设置都不动。
+        host.set_setting("refresh_secs", "5");
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+
+        assert_eq!(armed(&host), Some(5_000), "心跳必须按新间隔重装，而不是留着一小时的旧定时器");
+        assert_eq!(host.requests().len(), 1, "只是间隔变了，不必额外请求一次");
+        let item = host.status_items().get(STATUS_ID).cloned().expect("状态栏条目");
+        assert!(
+            item.tooltip.unwrap_or_default().contains("每 5 秒刷新"),
+            "提示里的间隔也要跟着改"
+        );
+    }
+
+    #[test]
+    fn lengthening_the_interval_rearms_the_timer_on_the_next_heartbeat() {
+        let host = mock_host(5);
+        let mut plugin = start(&host);
+        assert_eq!(armed(&host), Some(5_000));
+
+        host.set_setting("refresh_secs", "300");
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        assert_eq!(armed(&host), Some(300_000));
+    }
+
+    #[test]
+    fn an_unchanged_long_interval_is_not_rearmed_or_refetched_by_heartbeats() {
+        let host = mock_host(300);
+        let mut plugin = start(&host);
+        assert_eq!(armed(&host), Some(300_000));
+
+        // 连续 3 个心跳（180 秒）都没等到定时器触发，也不该重装/重新请求：
+        // 兜底阈值是「间隔 + 180 秒」，300 秒的间隔还不到时候。
+        for _ in 0..3 {
+            plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        }
+        assert_eq!(armed(&host), Some(300_000));
+        assert_eq!(host.requests().len(), 1, "没变就只数心跳，不该打扰定时器");
+
+        // 再数 4 个心跳（累计 420 秒），仍不到 300 + 180，依旧不该动。
+        for _ in 0..4 {
+            plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        }
+        assert_eq!(host.requests().len(), 1, "420 秒 < 300 + 180，还在正常范围内");
+        // 第 8 个心跳累计 480 秒 = 300 + 180，这时才认定链断了，兜底重新拉一次。
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        assert_eq!(host.requests().len(), 2, "累计 480 秒 ≥ 300 + 180，兜底重新拉一次");
+    }
+
+    #[test]
+    fn a_failed_request_keeps_the_last_price() {
+        let host = mock_host(30);
+        let mut plugin = start(&host);
+        let painted = host.status_items().get(STATUS_ID).cloned().expect("状态栏条目");
+        assert!(painted.text.starts_with("BTC 97,120.45"), "{}", painted.text);
+
+        host.on_fetch(|_| Err(Error::Failed("boom".into())));
+        plugin.handle_events(&[Event::Timer(TIMER_ID.to_owned())], &host.invocation());
+
+        let failed = host.status_items().get(STATUS_ID).cloned().expect("状态栏条目");
+        assert_eq!(failed.text, format!("{} ⚠", painted.text), "失败只加标记，价格留着");
+        assert!(failed.tooltip.unwrap_or_default().contains("boom"));
+    }
+
+    #[test]
+    fn changing_symbols_takes_effect_on_the_next_heartbeat() {
+        let host = mock_host(3600);
+        let mut plugin = start(&host);
+        host.set_setting("symbols", "\"ETHUSDT\"");
+        // 接口只返回 BTC，所以这次请求会失败；关键是它确实发了请求并按新设置重装。
+        plugin.handle_events(&[Event::Scheduled], &host.invocation());
+        assert_eq!(host.requests().len(), 2, "交易对变了要重新请求");
+        assert!(host.requests()[1].url.contains("ETHUSDT"));
+        assert_eq!(armed(&host), Some(3_600_000));
     }
 }

@@ -1,6 +1,6 @@
 id = "zry.crypto-price"
 name = "Crypto Price"
-version = "0.1.1"
+version = "0.1.2"
 description = "在状态栏显示加密货币价格。可配置任意数量的交易对（如 BTCUSDT、ETHUSDT），按设定的间隔定时刷新行情，点击状态栏条目立即刷新。不需要 API Key。"
 authors = ["zry"]
 license = "MIT"

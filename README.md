@@ -99,8 +99,8 @@ IDE **只在打开「设置 › 插件」时**读这个文件，所以写完要�
 
 ```sh
 "$CLI" build
-"$CLI" pack . --key .publish/zry.key --publisher zry --out dist/zry.crypto-price-0.1.1.oiplugin
-"$CLI" check dist/zry.crypto-price-0.1.1.oiplugin        # 按安装时的标准复验，必须 ok
+"$CLI" pack . --key .publish/zry.key --publisher zry --out dist/zry.crypto-price-0.1.2.oiplugin
+"$CLI" check dist/zry.crypto-price-0.1.2.oiplugin        # 按安装时的标准复验，必须 ok
 ```
 
 签名是对 `openidea-plugin/1\n<id>\n<version>\n<digest>` 的 Ed25519，`digest` 是包内文件
